@@ -1,0 +1,199 @@
+name: Build TB710FU Updated ARM64 Drivers
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify LLVM toolchain
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "$env:ProgramFiles\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          clang --version
+          lld-link --version
+          llvm-dlltool --version
+
+      - name: Install WDK 10.0.26100
+        shell: pwsh
+        run: |
+          $wdkUrl = "https://download.microsoft.com/download/41fb59c2-1723-45f9-a270-96b73ad58233/KIT_BUNDLE_WDK_MEDIACREATION/wdksetup.exe"
+          Write-Host "Downloading WDK 26100..."
+          Invoke-WebRequest -Uri $wdkUrl -OutFile "$env:TEMP\wdksetup.exe" -UseBasicParsing
+          Write-Host "Installing WDK 26100..."
+          $p = Start-Process -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/quiet","/norestart","/features","OptionId.WindowsDriverKitComplete" -Wait -PassThru
+          Write-Host "WDK exit code: $($p.ExitCode)"
+          $kitRoot = "C:\Program Files (x86)\Windows Kits\10"
+          $ver = (Get-ChildItem "$kitRoot\Include" -Directory | Where-Object { Test-Path "$($_.FullName)\km\wdm.h" } | Sort-Object Name -Descending | Select-Object -First 1).Name
+          if (-not $ver) { throw "WDK km headers not found under $kitRoot\Include" }
+          Write-Host "Detected WDK version: $ver"
+          "WDK_ROOT=$kitRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WDK_VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Generate WDK import libs from .def
+        shell: pwsh
+        run: |
+          $outLib = "drivers/wdk-arm64/lib"
+          New-Item -ItemType Directory -Force -Path $outLib | Out-Null
+          Get-ChildItem "drivers/wdk-defs/*.def" | ForEach-Object {
+            $base = $_.BaseName
+            llvm-dlltool -m arm64 -d $_.FullName -l "$outLib/$base.lib"
+            if ($LASTEXITCODE -ne 0) { throw "llvm-dlltool failed for $base" }
+            Write-Host "[OK] $outLib/$base.lib"
+          }
+
+      - name: Build tb710gpu (Adreno750.sys 1.0.17.8)
+        shell: pwsh
+        run: |
+          $root = "drivers/tb710gpu"
+          $src = "$root/src"
+          $out = "dist/tb710gpu"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $wdk = $env:WDK_ROOT
+          $ver = $env:WDK_VER
+          $cflags = @(
+            "--target=aarch64-pc-windows-msvc",
+            "-fms-extensions", "-fms-compatibility", "-fms-compatibility-version=19.38",
+            "-D_ARM64_", "-DARM64", "-D_WIN64", "-D_KERNEL_MODE", "-DNTDDI_VERSION=0x0A00000F",
+            "-DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1",
+            "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-mno-stack-arg-probe",
+            "-O2", "-Wall", "-Wextra", "-Wno-unknown-pragmas", "-Wno-microsoft-anon-tag", "-Wno-pragma-pack",
+            "-Wno-missing-field-initializers", "-Wno-unused-parameter", "-Wno-ignored-attributes",
+            "-Wno-incompatible-pointer-types-discards-qualifiers",
+            "-I$src", "-I$root",
+            "-isystem", "$wdk\Include\$ver\km",
+            "-isystem", "$wdk\Include\$ver\shared",
+            "-isystem", "$wdk\Include\$ver\km\crt"
+          )
+          $objs = @()
+          foreach ($f in @("a740_sched.c","ddi.c","disp.c","eng.c","hw.c","log.c","msm.c")) {
+            Write-Host "[CC] $f"
+            $obj = "$out/$([IO.Path]::GetFileNameWithoutExtension($f)).obj"
+            & clang @cflags -c "$src/$f" -o $obj
+            if ($LASTEXITCODE -ne 0) { throw "clang failed on $f" }
+            $objs += $obj
+          }
+          Write-Host "[AS] smc_arm64.S"
+          & clang --target=aarch64-pc-windows-msvc -c "$src/smc_arm64.S" -o "$out/smc_arm64.obj"
+          if ($LASTEXITCODE -ne 0) { throw "clang failed on smc_arm64.S" }
+          $objs += "$out/smc_arm64.obj"
+
+          Write-Host "[LD] Adreno750.sys"
+          $libDir = "$wdk\Lib\$ver\km\arm64"
+          & lld-link /NOLOGO /DRIVER /SUBSYSTEM:NATIVE,10.00 /OSVERSION:10.0 `
+            /BASE:0x1C0000000 /DYNAMICBASE /HIGHENTROPYVA /FIXED:NO /NXCOMPAT `
+            /TSAWARE:NO /INTEGRITYCHECK /INCREMENTAL:NO /MERGE:.rdata=.text `
+            /ENTRY:GsDriverEntry `
+            "/OUT:$out/Adreno750.sys" `
+            @objs `
+            "$libDir\ntoskrnl.lib" "$libDir\hal.lib" "$libDir\displib.lib" `
+            "$libDir\libcntpr.lib" "$libDir\bufferoverflowfastfailk.lib"
+          if ($LASTEXITCODE -ne 0) { throw "lld-link failed for Adreno750.sys" }
+          Remove-Item "$out/*.obj" -Force
+          Copy-Item "$root/Adreno750.inf" "$out/"
+          Copy-Item "$root/freedreno_icd.aarch64.json" "$out/" -ErrorAction SilentlyContinue
+          Copy-Item "$root/freedreno_icd.x86.json" "$out/" -ErrorAction SilentlyContinue
+
+      - name: Build tb710cam (tb710cam.sys 1.0.12.4)
+        shell: pwsh
+        run: |
+          $root = "drivers/tb710cam"
+          $src = "$root/src"
+          $out = "dist/tb710cam"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $wdk = $env:WDK_ROOT
+          $ver = $env:WDK_VER
+          $cflags = @(
+            "--target=aarch64-pc-windows-msvc",
+            "-fms-extensions", "-fms-compatibility", "-fms-compatibility-version=19.38",
+            "-D_ARM64_", "-DARM64", "-D_WIN64", "-D_KERNEL_MODE", "-DNTDDI_VERSION=0x0A00000F",
+            "-DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1",
+            "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-mno-stack-arg-probe",
+            "-O2", "-Wall", "-Wextra", "-Wno-unknown-pragmas", "-Wno-microsoft-anon-tag", "-Wno-pragma-pack",
+            "-Wno-missing-field-initializers", "-Wno-unused-parameter", "-Wno-ignored-attributes",
+            "-Wno-incompatible-pointer-types-discards-qualifiers",
+            "-I$src",
+            "-isystem", "$wdk\Include\$ver\km",
+            "-isystem", "$wdk\Include\$ver\shared",
+            "-isystem", "$wdk\Include\$ver\km\crt"
+          )
+          & clang @cflags -c "$src/tb710cam.c" -o "$out/tb710cam.obj"
+          if ($LASTEXITCODE -ne 0) { throw "clang failed on tb710cam.c" }
+          $libDir = "$wdk\Lib\$ver\km\arm64"
+          & lld-link /NOLOGO /DRIVER /SUBSYSTEM:NATIVE,10.00 /OSVERSION:10.0 `
+            /DYNAMICBASE /HIGHENTROPYVA /FIXED:NO /NXCOMPAT `
+            /TSAWARE:NO /INTEGRITYCHECK /INCREMENTAL:NO /OPT:REF /OPT:ICF `
+            /ENTRY:GsDriverEntry `
+            "/OUT:$out/tb710cam.sys" `
+            "$out/tb710cam.obj" `
+            "$libDir\ntoskrnl.lib" "$libDir\hal.lib" "$libDir\ks.lib" `
+            "$libDir\ksguid.lib" "$libDir\libcntpr.lib" "$libDir\bufferoverflowfastfailk.lib"
+          if ($LASTEXITCODE -ne 0) { throw "lld-link failed for tb710cam.sys" }
+          Remove-Item "$out/*.obj" -Force
+          Copy-Item "$root/tb710cam.inf" "$out/"
+          Copy-Item "$root/install_cam.ps1" "$out/"
+
+      - name: Build freestanding WDM drivers (tb710batt, tb710bt, tb710keys)
+        shell: pwsh
+        run: |
+          $libDir = "drivers/wdk-arm64/lib"
+          $commonFlags = @(
+            "--target=aarch64-pc-windows-msvc",
+            "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-ffreestanding", "-fno-stack-protector", "-fno-exceptions",
+            "-mno-outline-atomics", "-mgeneral-regs-only"
+          )
+
+          # tb710batt
+          New-Item -ItemType Directory -Force -Path "dist/tb710batt" | Out-Null
+          & clang @commonFlags -c "drivers/tb710batt/tb710batt.c" -o "dist/tb710batt/tb710batt.obj"
+          if ($LASTEXITCODE -ne 0) { throw "clang failed on tb710batt.c" }
+          & lld-link /DRIVER:WDM /SUBSYSTEM:NATIVE,10.0 /ENTRY:DriverEntry /NODEFAULTLIB /MACHINE:ARM64 /DYNAMICBASE /TSAWARE:NO /RELEASE /OPT:REF /OPT:ICF /OUT:dist/tb710batt/tb710batt.sys dist/tb710batt/tb710batt.obj "$libDir/ntoskrnl.lib" "$libDir/battc.lib"
+          if ($LASTEXITCODE -ne 0) { throw "lld-link failed on tb710batt.sys" }
+          Remove-Item "dist/tb710batt/*.obj" -Force
+          Copy-Item "drivers/tb710batt/tb710batt.inf","drivers/tb710batt/install_batt.ps1" "dist/tb710batt/"
+
+          # tb710bt
+          New-Item -ItemType Directory -Force -Path "dist/tb710bt" | Out-Null
+          & clang @commonFlags -c "drivers/tb710bt/tb710bt.c" -o "dist/tb710bt/tb710bt.obj"
+          if ($LASTEXITCODE -ne 0) { throw "clang failed on tb710bt.c" }
+          & lld-link /DRIVER:WDM /SUBSYSTEM:NATIVE,10.0 /ENTRY:DriverEntry /NODEFAULTLIB /MACHINE:ARM64 /DYNAMICBASE /TSAWARE:NO /RELEASE /OPT:REF /OPT:ICF /OUT:dist/tb710bt/tb710bt.sys dist/tb710bt/tb710bt.obj "$libDir/ntoskrnl.lib"
+          if ($LASTEXITCODE -ne 0) { throw "lld-link failed on tb710bt.sys" }
+          Remove-Item "dist/tb710bt/*.obj" -Force
+          Copy-Item "drivers/tb710bt/tb710bt.inf" "dist/tb710bt/"
+
+          # tb710keys
+          New-Item -ItemType Directory -Force -Path "dist/tb710keys" | Out-Null
+          & clang @commonFlags -c "drivers/tb710keys/tb710keys.c" -o "dist/tb710keys/tb710keys.obj"
+          if ($LASTEXITCODE -ne 0) { throw "clang failed on tb710keys.c" }
+          & lld-link /DRIVER:WDM /SUBSYSTEM:NATIVE,10.0 /ENTRY:DriverEntry /NODEFAULTLIB /MACHINE:ARM64 /DYNAMICBASE /TSAWARE:NO /RELEASE /OPT:REF /OPT:ICF /OUT:dist/tb710keys/tb710keys.sys dist/tb710keys/tb710keys.obj "$libDir/ntoskrnl.lib" "$libDir/hidclass.lib"
+          if ($LASTEXITCODE -ne 0) { throw "lld-link failed on tb710keys.sys" }
+          Remove-Item "dist/tb710keys/*.obj" -Force
+          Copy-Item "drivers/tb710keys/tb710keys.inf","drivers/tb710keys/install_keys.ps1" "dist/tb710keys/"
+
+      - name: Verify PE headers
+        shell: pwsh
+        run: |
+          python -c '
+          import glob, struct, hashlib
+          for p in sorted(glob.glob("dist/**/*.sys", recursive=True)):
+              d = open(p, "rb").read()
+              pe = struct.unpack_from("<I", d, 0x3c)[0]
+              mach = struct.unpack_from("<H", d, pe+4)[0]
+              sub = struct.unpack_from("<H", d, pe+24+68)[0]
+              print(f"[OK] {p}: {len(d):,} B | mach=0x{mach:04x} sub={sub} | sha256={hashlib.sha256(d).hexdigest()[:16]}")
+              assert mach == 0xaa64 and sub == 1
+          '
+
+      - name: Upload built drivers artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb710fu-updated-drivers
+          path: dist/
