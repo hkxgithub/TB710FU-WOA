@@ -19,7 +19,7 @@ jobs:
           }
           clang --version
           lld-link --version
-          llvm-dlltool --version
+          Get-Command llvm-dlltool | Select-Object Source
 
       - name: Install WDK 10.0.26100
         shell: pwsh
