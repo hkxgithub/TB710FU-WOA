@@ -161,6 +161,8 @@ jobs:
           Copy-Item "drivers/tb710batt/tb710batt.inf","drivers/tb710batt/install_batt.ps1" "dist/tb710batt/"
 
           # tb710bt
+          New-Item -ItemType Directory -Force -Path "woa-drivers/tb710touch" | Out-Null
+          Copy-Item "drivers/tb710touch/wdm_arm64.h" "woa-drivers/tb710touch/"
           New-Item -ItemType Directory -Force -Path "dist/tb710bt" | Out-Null
           & clang @commonFlags -c "drivers/tb710bt/tb710bt.c" -o "dist/tb710bt/tb710bt.obj"
           if ($LASTEXITCODE -ne 0) { throw "clang failed on tb710bt.c" }
