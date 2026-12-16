@@ -28,7 +28,7 @@ jobs:
           Write-Host "Downloading WDK 26100..."
           Invoke-WebRequest -Uri $wdkUrl -OutFile "$env:TEMP\wdksetup.exe" -UseBasicParsing
           Write-Host "Installing WDK 26100..."
-          $p = Start-Process -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/quiet","/norestart","/features","OptionId.WindowsDriverKitComplete" -Wait -PassThru
+          $p = Start-Process -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/quiet","/norestart","/features","+" -Wait -PassThru
           Write-Host "WDK exit code: $($p.ExitCode)"
           $kitRoot = "C:\Program Files (x86)\Windows Kits\10"
           $ver = (Get-ChildItem "$kitRoot\Include" -Directory | Where-Object { Test-Path "$($_.FullName)\km\wdm.h" } | Sort-Object Name -Descending | Select-Object -First 1).Name
