@@ -47,7 +47,9 @@ static BOOLEAN NotifyRoutine(PVOID Ctx)
         return TRUE;
     }
     if (n->Fence != 0u &&
-        (LONG)(n->Fence - n->Adapter->LastCompletedFence[node]) > 0) {
+        (LONG)(n->Fence - n->Adapter->LastCompletedFence[node]) > 0 &&
+        (n->Adapter->LastSubmittedFence[node] == 0u ||
+         (LONG)(n->Adapter->LastSubmittedFence[node] - n->Fence) >= 0)) {
         d.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
         d.DmaCompleted.SubmissionFenceId = n->Fence;
         d.DmaCompleted.NodeOrdinal = node;
@@ -237,7 +239,11 @@ static VOID DdiTrackSubmit(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG WddmFence,
     KeReleaseSpinLock(&g_TrackLock, irql);
 
     if (doneNow) {
-        CompleteFence(A, NodeOrdinal, WddmFence);
+        /* Complete asynchronously via EngThread so DxgkCbNotifyInterrupt never races
+         * ahead of DxgkDdiSubmitCommand* returning to dxgmms2 (prevents 0x119 param1=1). */
+        if (!NT_SUCCESS(EngSubmitNodePrio(NodeOrdinal, NULL, 0u, WddmFence, FALSE, 0u))) {
+            CompleteFence(A, NodeOrdinal, WddmFence);
+        }
         InterlockedIncrement(&g_TrackCompletes);
         return;
     }
@@ -247,7 +253,6 @@ static VOID DdiTrackSubmit(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG WddmFence,
         InterlockedIncrement(&g_TrackCompletes);
     }
     HwArmFenceIrqPublic();
-    DdiTrackPollCompletion(FALSE);
 }
 
 static BOOLEAN TgWideContainsAsciiI(const WCHAR *Buf, ULONG CharCount, const CHAR *Needle)
@@ -2077,7 +2082,14 @@ static NTSTATUS APIENTRY TgSubmitCommandVirtual(const HANDLE hAdapter, const DXG
             if (A->SubmissionFenceId != 0u) {
                 a->LastSubmittedFence[node] = A->SubmissionFenceId;
             }
-            DdiTrackSubmit(a, node, A->SubmissionFenceId, tr->hw_fence, tr->max_span_ms, tr->flags);
+            if (EngGetQueueDepth() == 0) {
+                DdiTrackSubmit(a, node, A->SubmissionFenceId, tr->hw_fence, tr->max_span_ms, tr->flags);
+                return STATUS_SUCCESS;
+            }
+            DdiTrackFlushNode(node);
+            if (!NT_SUCCESS(EngSubmitNodePrio(node, NULL, 0u, A->SubmissionFenceId, FALSE, 0u))) {
+                CompleteFence(a, node, A->SubmissionFenceId);
+            }
             return STATUS_SUCCESS;
         }
     }
