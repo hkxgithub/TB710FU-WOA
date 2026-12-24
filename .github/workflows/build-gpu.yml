@@ -1,0 +1,106 @@
+name: Build TB710FU GPU Driver 1.0.27.0
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify LLVM toolchain
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "$env:ProgramFiles\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          clang --version
+          lld-link --version
+
+      - name: Install WDK 10.0.26100
+        shell: pwsh
+        run: |
+          $wdkUrl = "https://download.microsoft.com/download/41fb59c2-1723-45f9-a270-96b73ad58233/KIT_BUNDLE_WDK_MEDIACREATION/wdksetup.exe"
+          Invoke-WebRequest -Uri $wdkUrl -OutFile "$env:TEMP\wdksetup.exe" -UseBasicParsing
+          $p = Start-Process -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/quiet","/norestart","/features","+" -Wait -PassThru
+          Write-Host "WDK exit code: $($p.ExitCode)"
+          $kitRoot = "C:\Program Files (x86)\Windows Kits\10"
+          $ver = (Get-ChildItem "$kitRoot\Include" -Directory | Where-Object { Test-Path "$($_.FullName)\km\wdm.h" } | Sort-Object Name -Descending | Select-Object -First 1).Name
+          if (-not $ver) { throw "WDK km headers not found" }
+          "WDK_ROOT=$kitRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WDK_VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build tb710gpu (Adreno750.sys 1.0.27.0)
+        shell: pwsh
+        run: |
+          $root = "drivers/tb710gpu"
+          $src = "$root/src"
+          $out = "dist/tb710gpu"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $wdk = $env:WDK_ROOT
+          $ver = $env:WDK_VER
+          $cflags = @(
+            "--target=aarch64-pc-windows-msvc",
+            "-fms-extensions", "-fms-compatibility", "-fms-compatibility-version=19.38",
+            "-D_ARM64_", "-DARM64", "-D_WIN64", "-D_KERNEL_MODE", "-DNTDDI_VERSION=0x0A00000F",
+            "-DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1",
+            "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-mno-stack-arg-probe",
+            "-O2", "-Wall", "-Wextra", "-Wno-unknown-pragmas", "-Wno-microsoft-anon-tag", "-Wno-pragma-pack",
+            "-Wno-missing-field-initializers", "-Wno-unused-parameter", "-Wno-ignored-attributes",
+            "-Wno-incompatible-pointer-types-discards-qualifiers",
+            "-I$src", "-I$root",
+            "-isystem", "$wdk\Include\$ver\km",
+            "-isystem", "$wdk\Include\$ver\shared",
+            "-isystem", "$wdk\Include\$ver\km\crt"
+          )
+          $objs = @()
+          foreach ($f in @("a740_sched.c","ddi.c","disp.c","eng.c","hw.c","log.c","msm.c")) {
+            Write-Host "[CC] $f"
+            $obj = "$out/$([IO.Path]::GetFileNameWithoutExtension($f)).obj"
+            & clang @cflags -c "$src/$f" -o $obj
+            if ($LASTEXITCODE -ne 0) { throw "clang failed on $f" }
+            $objs += $obj
+          }
+          Write-Host "[AS] smc_arm64.S"
+          & clang --target=aarch64-pc-windows-msvc -c "$src/smc_arm64.S" -o "$out/smc_arm64.obj"
+          if ($LASTEXITCODE -ne 0) { throw "clang failed on smc_arm64.S" }
+          $objs += "$out/smc_arm64.obj"
+
+          Write-Host "[LD] Adreno750.sys"
+          $libDir = "$wdk\Lib\$ver\km\arm64"
+          & lld-link /NOLOGO /DRIVER /SUBSYSTEM:NATIVE,10.00 /OSVERSION:10.0 `
+            /BASE:0x1C0000000 /DYNAMICBASE /HIGHENTROPYVA /FIXED:NO /NXCOMPAT `
+            /TSAWARE:NO /INTEGRITYCHECK /INCREMENTAL:NO /MERGE:.rdata=.text `
+            /ENTRY:GsDriverEntry `
+            "/OUT:$out/Adreno750.sys" `
+            @objs `
+            "$libDir\ntoskrnl.lib" "$libDir\hal.lib" "$libDir\displib.lib" `
+            "$libDir\libcntpr.lib" "$libDir\bufferoverflowfastfailk.lib"
+          if ($LASTEXITCODE -ne 0) { throw "lld-link failed for Adreno750.sys" }
+          Remove-Item "$out/*.obj" -Force
+          Copy-Item "$root/Adreno750.inf" "$out/"
+          Copy-Item "$root/freedreno_icd.aarch64.json" "$out/" -ErrorAction SilentlyContinue
+          Copy-Item "$root/freedreno_icd.x86.json" "$out/" -ErrorAction SilentlyContinue
+
+      - name: Verify PE header
+        shell: pwsh
+        run: |
+          python -c '
+          import struct, hashlib
+          p = "dist/tb710gpu/Adreno750.sys"
+          d = open(p, "rb").read()
+          pe = struct.unpack_from("<I", d, 0x3c)[0]
+          mach = struct.unpack_from("<H", d, pe+4)[0]
+          sub = struct.unpack_from("<H", d, pe+24+68)[0]
+          print(f"[OK] {p}: {len(d):,} B | mach=0x{mach:04x} sub={sub} | sha256={hashlib.sha256(d).hexdigest()[:16]}")
+          assert mach == 0xaa64 and sub == 1
+          '
+
+      - name: Upload built GPU driver artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb710gpu-1.0.27.0
+          path: dist/tb710gpu/
