@@ -28,6 +28,7 @@ static volatile LONG    g_ScanKick = 0;
 static volatile LONG    g_FStatePending = -1;
 static volatile LONG    g_AbortStall = 0;
 static volatile LONG    g_QueueDepth = 0;
+static volatile LONG    g_InFlight = 0;
 static volatile LONG    g_BltCount = 0;
 static ENG_ITEM         g_PreemptSlots[8];
 static ENG_ITEM         g_RenderSlots[32];
@@ -325,6 +326,7 @@ static VOID EngThread(PVOID Ctx)
             KeAcquireSpinLock(&g_QueueLock, &irql);
             it = DequeueHighestPrioLocked();
             if (it != NULL) {
+                InterlockedIncrement(&g_InFlight);
                 InterlockedDecrement(&g_QueueDepth);
             }
             KeReleaseSpinLock(&g_QueueLock, irql);
@@ -349,6 +351,7 @@ static VOID EngThread(PVOID Ctx)
                     ExFreePoolWithTag(it, A740_POOL_TAG);
                 }
                 g_Done(g_DoneCtx, node, fence, TRUE);
+                InterlockedDecrement(&g_InFlight);
                 continue;
             }
             Execute(it);
@@ -374,6 +377,7 @@ static VOID EngThread(PVOID Ctx)
                 InterlockedExchange(&g_AbortStall, 0);
             }
             g_Done(g_DoneCtx, it->NodeOrdinal, it->Fence, FALSE);
+            InterlockedDecrement(&g_InFlight);
             if (it->IsStatic) {
                 KeAcquireSpinLock(&g_QueueLock, &irql);
                 it->IsStatic = FALSE;
@@ -629,5 +633,6 @@ ULONG EngGetBltCount(VOID)
 
 LONG EngGetQueueDepth(VOID)
 {
-    return InterlockedCompareExchange(&g_QueueDepth, 0, 0);
+    return InterlockedCompareExchange(&g_QueueDepth, 0, 0) +
+           InterlockedCompareExchange(&g_InFlight, 0, 0);
 }
