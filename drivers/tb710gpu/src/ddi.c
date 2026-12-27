@@ -45,11 +45,14 @@ static BOOLEAN NotifyRoutine(PVOID Ctx)
         d.DmaPreempted.EngineOrdinal = 0;
         d.DmaPreempted.LastCompletedFenceId = n->Adapter->LastCompletedFence[node];
         n->Adapter->Dxgk.DxgkCbNotifyInterrupt(n->Adapter->Dxgk.DeviceHandle, &d);
+        n->Adapter->LastSubmittedFence[node] = n->Adapter->LastCompletedFence[node];
         n->Adapter->Dxgk.DxgkCbQueueDpc(n->Adapter->Dxgk.DeviceHandle);
         return TRUE;
     }
     if (n->Fence != 0u &&
-        (LONG)(n->Fence - n->Adapter->LastCompletedFence[node]) > 0) {
+        (LONG)(n->Fence - n->Adapter->LastCompletedFence[node]) > 0 &&
+        (n->Adapter->LastSubmittedFence[node] == 0u ||
+         (LONG)(n->Adapter->LastSubmittedFence[node] - n->Fence) >= 0)) {
         d.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
         d.DmaCompleted.SubmissionFenceId = n->Fence;
         d.DmaCompleted.NodeOrdinal = node;
@@ -142,12 +145,11 @@ static VOID DdiTrackFlushNode(ULONG NodeOrdinal)
         rem += (LONG)g_TrackQ[n].count;
     }
     InterlockedExchange(&g_TrackPending, rem);
-    KeReleaseSpinLock(&g_TrackLock, irql);
-
-    for (ULONG i = 0u; i < count; i++) {
-        CompleteFence(a, doneBuf[i].node, doneBuf[i].wddm_fence);
-        InterlockedIncrement(&g_TrackCompletes);
+    if (count > 0u) {
+        CompleteFence(a, doneBuf[count - 1u].node, doneBuf[count - 1u].wddm_fence);
+        InterlockedAdd(&g_TrackCompletes, (LONG)count);
     }
+    KeReleaseSpinLock(&g_TrackLock, irql);
 }
 
 static ULONG DdiTrackDrainPass(A740_ADAPTER *A, BOOLEAN ForceAll, PLONG OutRemaining)
@@ -172,13 +174,12 @@ static ULONG DdiTrackDrainPass(A740_ADAPTER *A, BOOLEAN ForceAll, PLONG OutRemai
         }
         InterlockedExchange(&g_TrackPending, totalRem);
         rem = totalRem;
-        KeReleaseSpinLock(&g_TrackLock, irql);
-
-        for (ULONG i = 0u; i < count; i++) {
-            CompleteFence(A, doneBuf[i].node, doneBuf[i].wddm_fence);
-            InterlockedIncrement(&g_TrackCompletes);
-            totalDone++;
+        if (count > 0u) {
+            CompleteFence(A, doneBuf[count - 1u].node, doneBuf[count - 1u].wddm_fence);
+            InterlockedAdd(&g_TrackCompletes, (LONG)count);
+            totalDone += count;
         }
+        KeReleaseSpinLock(&g_TrackLock, irql);
     }
     if (OutRemaining != NULL) {
         *OutRemaining = rem;
@@ -248,7 +249,11 @@ static VOID DdiTrackSubmit(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG WddmFence,
     KeReleaseSpinLock(&g_TrackLock, irql);
 
     if (doneNow) {
-        CompleteFence(A, NodeOrdinal, WddmFence);
+        /* Complete asynchronously via EngThread so DxgkCbNotifyInterrupt never races
+         * ahead of DxgkDdiSubmitCommand* returning to dxgmms2 (prevents 0x119 param1=1). */
+        if (!NT_SUCCESS(EngSubmitNodePrio(NodeOrdinal, NULL, 0u, WddmFence, FALSE, 0u))) {
+            CompleteFence(A, NodeOrdinal, WddmFence);
+        }
         InterlockedIncrement(&g_TrackCompletes);
         return;
     }
@@ -258,7 +263,6 @@ static VOID DdiTrackSubmit(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG WddmFence,
         InterlockedIncrement(&g_TrackCompletes);
     }
     HwArmFenceIrqPublic();
-    DdiTrackPollCompletion(FALSE);
 }
 
 static BOOLEAN TgWideContainsAsciiI(const WCHAR *Buf, ULONG CharCount, const CHAR *Needle)
