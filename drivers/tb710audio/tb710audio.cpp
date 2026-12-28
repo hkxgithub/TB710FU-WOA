@@ -171,7 +171,7 @@ public:
         const ULONG maxSz  = 32U * (TB710_SAMPLE_RATE / 100U) * blockAlign;
         ULONG gran = nCount * fiveMs;
         ULONG sz   = RequestedSize;
-        if (sz < 2U * fiveMs) sz = 2U * fiveMs;
+        if (sz < 8U * fiveMs) sz = 8U * fiveMs; /* 40 ms minimum ring */
         sz = ((sz + gran - 1U) / gran) * gran;
         if (sz > maxSz) sz = (maxSz / gran) * gran;
         if (sz < gran) sz = gran;
@@ -997,7 +997,7 @@ private:
         const ULONG maxSz  = 32U * (TB710_MIC_SAMPLE_RATE / 100U) * TB710_MIC_BLOCK_ALIGN;
         ULONG gran = nCount * fiveMs;
         ULONG sz   = RequestedSize;
-        if (sz < 2U * fiveMs) sz = 2U * fiveMs;
+        if (sz < 8U * fiveMs) sz = 8U * fiveMs; /* 40 ms minimum ring */
         sz = ((sz + gran - 1U) / gran) * gran;
         if (sz > maxSz) sz = (maxSz / gran) * gran;
         if (sz < gran) sz = gran;
