@@ -2301,12 +2301,40 @@ NTSTATUS Tb710AudHwStartStream(TB710_AUD_HW *Hw) {
     }
     Hw->GraphOpen = TRUE;
 
-    /* 5. Wake 1 ms high-res WaveRT notification thread immediately so no period is missed while amps power up. */
+    /* 5. Wake 1 ms high-res WaveRT notification thread immediately so no period is missed while amps power up.
+     *    A freshly opened AudioReach PULL_MODE graph always begins reading at ring offset 0.
+     *    On KSSTATE_PAUSE -> KSSTATE_RUN resume, CompletedBytes may not be aligned to RingSize;
+     *    advance it monotonically to the next RingSize multiple + current ADSP PosVa->Index so
+     *    (PlayOffset % RingSize) stays phase-locked to the hardware DMA cursor. */
     {
+        uint32_t curIdx = 0U, curFc = 0U;
+        const AR_SHMEM_POS_BUF *pb = Hw->PosVa;
+        if (pb && Hw->RingSize > 0U) {
+            for (int r = 0; r < 10; r++) {
+                uint32_t fc1, fc2, idx;
+                KeMemoryBarrier();
+                fc1 = pb->FrameCounter;
+                KeMemoryBarrier();
+                idx = pb->Index;
+                KeMemoryBarrier();
+                fc2 = pb->FrameCounter;
+                if (fc1 == fc2) {
+                    if (idx < Hw->RingSize) { curIdx = idx; curFc = fc1; }
+                    break;
+                }
+            }
+        }
         KIRQL irql;
         KeAcquireSpinLock(&Hw->PosLock, &irql);
-        Hw->LastPosIndex = 0U;
-        Hw->LastFrameCounter = 0U;
+        if (Hw->RingSize > 0U) {
+            ULONGLONG rem = (ULONGLONG)Hw->CompletedBytes % (ULONGLONG)Hw->RingSize;
+            if (rem != 0ULL) {
+                Hw->CompletedBytes += (LONGLONG)((ULONGLONG)Hw->RingSize - rem);
+            }
+            Hw->CompletedBytes += (LONGLONG)curIdx;
+        }
+        Hw->LastPosIndex = curIdx;
+        Hw->LastFrameCounter = curFc;
         KeReleaseSpinLock(&Hw->PosLock, irql);
     }
     KeClearEvent(&Hw->PumpStopEvent);
@@ -2363,6 +2391,12 @@ VOID Tb710AudHwStopStream(TB710_AUD_HW *Hw, BOOLEAN ResetPosition) {
         (void)PrmAudioClkReq(Hw, Hw->TdmClkId, Hw->TdmClkHz, FALSE);
         LpassCoreReleaseLocked(Hw, TB710_RES_PLAYBACK);
         Hw->ClocksOn = FALSE;
+    }
+
+    /* Clear stale PCM samples from the cyclic ring buffer after the ADSP graph is stopped
+     * so resuming playback never emits a burst of pre-pause audio while amps power up. */
+    if (Hw->RingVa && Hw->RingSize > 0U) {
+        RtlZeroMemory(Hw->RingVa, Hw->RingSize);
     }
 
     if (ResetPosition) {
