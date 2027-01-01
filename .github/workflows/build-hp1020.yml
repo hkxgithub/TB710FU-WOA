@@ -1,0 +1,150 @@
+name: Build HP LaserJet 1020 ARM64 Bridge
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare toolchain (check MSVC ARM64 or install llvm-mingw UCRT)
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "$env:ProgramFiles\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          clang --version
+
+          $msvcArm64 = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\lib\arm64\libcmt.lib" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $sdkArm64  = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Lib\*\um\arm64\kernel32.lib" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($msvcArm64 -and $sdkArm64) {
+            Write-Host "Found MSVC ARM64 libs: $($msvcArm64.DirectoryName)"
+            Write-Host "Found SDK ARM64 libs: $($sdkArm64.DirectoryName)"
+            "USE_TOOLCHAIN=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Write-Host "MSVC/SDK ARM64 user-mode libs not preinstalled; installing llvm-mingw UCRT..."
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest" -Headers @{ "User-Agent" = "gh-actions" }
+            $asset = $rel.assets | Where-Object { $_.name -match 'ucrt-x86_64\.zip$' } | Select-Object -First 1
+            if (-not $asset) { throw "No llvm-mingw ucrt-x86_64.zip asset found" }
+            Write-Host "Downloading $($asset.name)..."
+            $zip = "$env:TEMP\llvm-mingw.zip"
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip -UseBasicParsing
+            7z x $zip -o"$env:TEMP\llvm-mingw" -y | Out-Null
+            $bin = (Get-ChildItem "$env:TEMP\llvm-mingw" -Recurse -Filter "aarch64-w64-mingw32-clang.exe" | Select-Object -First 1).DirectoryName
+            if (-not $bin) { throw "aarch64-w64-mingw32-clang.exe not found after extraction" }
+            Write-Host "llvm-mingw bin: $bin"
+            $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "USE_TOOLCHAIN=mingw" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Download foo2zjs source and sihp1020 firmware
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "build_hp1020/shim/arpa" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist/hp1020-arm64/gs" | Out-Null
+          Set-Content -Path "build_hp1020/shim/unistd.h" -Value "/* shim */" -Encoding ASCII
+          Set-Content -Path "build_hp1020/shim/arpa/inet.h" -Value "/* shim */" -Encoding ASCII
+
+          $base = "https://raw.githubusercontent.com/koenkooi/foo2zjs/master"
+          foreach ($f in @("foo2zjs.c", "jbig.c", "jbig.h", "jbig_ar.c", "jbig_ar.h", "zjs.h", "arm2hpdl.c", "sihp1020.img")) {
+            Write-Host "Fetching $f..."
+            Invoke-WebRequest -Uri "$base/$f" -OutFile "build_hp1020/$f" -UseBasicParsing
+          }
+
+      - name: Build sihp1020.dl via arm2hpdl
+        shell: pwsh
+        run: |
+          if ($env:USE_TOOLCHAIN -eq "mingw") {
+            & x86_64-w64-mingw32-clang -O2 -include tools/hp1020-arm64/win_compat.h -Ibuild_hp1020 -Ibuild_hp1020/shim build_hp1020/arm2hpdl.c -o build_hp1020/arm2hpdl.exe
+          } else {
+            & clang -O2 -D_CRT_SECURE_NO_WARNINGS -include tools/hp1020-arm64/win_compat.h -Ibuild_hp1020 -Ibuild_hp1020/shim build_hp1020/arm2hpdl.c -o build_hp1020/arm2hpdl.exe
+          }
+          if ($LASTEXITCODE -ne 0) { throw "arm2hpdl build failed" }
+
+          python -c '
+          import subprocess
+          with open("dist/hp1020-arm64/sihp1020.dl", "wb") as f:
+              r = subprocess.run(["build_hp1020/arm2hpdl.exe", "build_hp1020/sihp1020.img"], stdout=f, check=True)
+          d = open("dist/hp1020-arm64/sihp1020.dl", "rb").read()
+          print(f"[OK] sihp1020.dl: {len(d):,} B | head={d[:16]!r}")
+          assert len(d) > 100000 and d.startswith(b"\x1b%-12345X@PJL")
+          '
+
+      - name: Build native ARM64 foo2zjs.exe and hp1020-bridge.exe
+        shell: pwsh
+        run: |
+          if ($env:USE_TOOLCHAIN -eq "mingw") {
+            Write-Host "[CC-ARM64-MINGW] foo2zjs.exe"
+            & aarch64-w64-mingw32-clang -O2 -include tools/hp1020-arm64/win_compat.h `
+              -Ibuild_hp1020 -Ibuild_hp1020/shim `
+              build_hp1020/foo2zjs.c build_hp1020/jbig.c build_hp1020/jbig_ar.c `
+              -o dist/hp1020-arm64/foo2zjs.exe
+            if ($LASTEXITCODE -ne 0) { throw "foo2zjs.exe build failed" }
+
+            Write-Host "[CC-ARM64-MINGW] hp1020-bridge.exe"
+            & aarch64-w64-mingw32-clang -O2 -municode -DUNICODE -D_UNICODE `
+              tools/hp1020-arm64/hp1020_bridge.c `
+              -lws2_32 -lsetupapi -ladvapi32 `
+              -o dist/hp1020-arm64/hp1020-bridge.exe
+            if ($LASTEXITCODE -ne 0) { throw "hp1020-bridge.exe build failed" }
+          } else {
+            Write-Host "[CC-ARM64-MSVC] foo2zjs.exe"
+            & clang --target=aarch64-pc-windows-msvc -O2 -D_CRT_SECURE_NO_WARNINGS `
+              -include tools/hp1020-arm64/win_compat.h `
+              -Ibuild_hp1020 -Ibuild_hp1020/shim `
+              build_hp1020/foo2zjs.c -c -o build_hp1020/foo2zjs.obj
+            if ($LASTEXITCODE -ne 0) { throw "foo2zjs.c failed" }
+            & clang --target=aarch64-pc-windows-msvc -O2 -D_CRT_SECURE_NO_WARNINGS -Ibuild_hp1020 build_hp1020/jbig.c -c -o build_hp1020/jbig.obj
+            if ($LASTEXITCODE -ne 0) { throw "jbig.c failed" }
+            & clang --target=aarch64-pc-windows-msvc -O2 -D_CRT_SECURE_NO_WARNINGS -Ibuild_hp1020 build_hp1020/jbig_ar.c -c -o build_hp1020/jbig_ar.obj
+            if ($LASTEXITCODE -ne 0) { throw "jbig_ar.c failed" }
+            & clang --target=aarch64-pc-windows-msvc build_hp1020/foo2zjs.obj build_hp1020/jbig.obj build_hp1020/jbig_ar.obj -o dist/hp1020-arm64/foo2zjs.exe
+            if ($LASTEXITCODE -ne 0) { throw "foo2zjs.exe link failed" }
+
+            Write-Host "[CC-ARM64-MSVC] hp1020-bridge.exe"
+            & clang --target=aarch64-pc-windows-msvc -O2 -DUNICODE -D_UNICODE -D_CRT_SECURE_NO_WARNINGS `
+              tools/hp1020-arm64/hp1020_bridge.c `
+              -lws2_32 -lsetupapi -ladvapi32 `
+              -o dist/hp1020-arm64/hp1020-bridge.exe
+            if ($LASTEXITCODE -ne 0) { throw "hp1020-bridge.exe build failed" }
+          }
+
+          python -c '
+          import struct, hashlib
+          for p in ["dist/hp1020-arm64/foo2zjs.exe", "dist/hp1020-arm64/hp1020-bridge.exe"]:
+              d = open(p, "rb").read()
+              pe = struct.unpack_from("<I", d, 0x3c)[0]
+              mach = struct.unpack_from("<H", d, pe+4)[0]
+              sub = struct.unpack_from("<H", d, pe+24+68)[0]
+              print(f"[OK] {p}: {len(d):,} B | mach=0x{mach:04x} sub={sub} | sha256={hashlib.sha256(d).hexdigest()[:16]}")
+              assert mach == 0xaa64
+          '
+
+      - name: Fetch Ghostscript 10.08.1 (gswin64c.exe + gsdll64.dll)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10081/gs10081w64.exe"
+          $exe = "$env:TEMP\gs10081w64.exe"
+          Invoke-WebRequest -Uri $url -OutFile $exe -UseBasicParsing
+          7z x $exe -o"$env:TEMP\gs_extract" -y | Out-Null
+          $gsExe = Get-ChildItem "$env:TEMP\gs_extract" -Recurse -Filter "gswin64c.exe" | Select-Object -First 1
+          $gsDll = Get-ChildItem "$env:TEMP\gs_extract" -Recurse -Filter "gsdll64.dll" | Select-Object -First 1
+          if (-not $gsExe -or -not $gsDll) { throw "gswin64c.exe or gsdll64.dll not found in gs10081w64.exe" }
+          Copy-Item $gsExe.FullName "dist/hp1020-arm64/gs/gswin64c.exe" -Force
+          Copy-Item $gsDll.FullName "dist/hp1020-arm64/gs/gsdll64.dll" -Force
+          Write-Host "[OK] Ghostscript copied:"
+          Get-ChildItem "dist/hp1020-arm64/gs" | Select-Object Name, Length
+
+          # Quick smoke test of standalone gswin64c.exe + gsdll64.dll
+          & "dist/hp1020-arm64/gs/gswin64c.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "gswin64c.exe --version failed" }
+
+      - name: Upload built HP 1020 ARM64 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: hp1020-arm64
+          path: dist/hp1020-arm64/
