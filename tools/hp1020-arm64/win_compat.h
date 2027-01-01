@@ -8,16 +8,19 @@
 #include <io.h>
 #include <fcntl.h>
 
-/* Force binary mode on stdin/stdout so PBM (P4) and ZjStream pipes are never corrupted by CRLF translation. */
+/* Force binary mode on stdin/stdout and default fopen() mode so PBM (P4), firmware,
+ * and ZjStream I/O are never corrupted by CRLF/Ctrl-Z text-mode translation. */
 #ifdef _MSC_VER
 #pragma section(".CRT$XCU", read)
 static void __cdecl hp1020_win_bin_stdio(void) {
+    _set_fmode(_O_BINARY);
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 }
 __declspec(allocate(".CRT$XCU")) static void (__cdecl *hp1020_win_bin_stdio_ptr)(void) = hp1020_win_bin_stdio;
 #elif defined(__GNUC__)
 __attribute__((constructor)) static void hp1020_win_bin_stdio(void) {
+    _set_fmode(_O_BINARY);
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 }
